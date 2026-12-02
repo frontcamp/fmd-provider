@@ -41,31 +41,7 @@ class Normalizer(CustomNormalizer):
         return yyyymmdd
 
     def _process_line(self, line: str) -> bool:
-
-        # Data example:
-        # {"messageId":"posttrade","instrumentIdentificationCode":"KYG875721634","tradingSystem":"7","mmtTradingMode":"U","mmtModificationInd":"-","tradingDateAndTime":"2026-09-18T05:30:00.478000000Z","price":47.145,"quantity":243.0,"priceCurrency":"EUR","venueOfPublication":"XCEF","priceNotation":1,"publicationDateAndTime":"2026-09-18T05:30:00.739000000Z","transactionIdentificationCode":"XGATKYG87572163420260918053000478396","venueOfExecution":"XGAT","mmtAlgoInd":"H"}
-
-        # Data fields:
-        # messageId: message type; posttrade or pretrade observed.
-        # instrumentIdentificationCode: instrument identifier; 12-character ISIN.
-        # tradingSystem: MMT market mechanism; 7 observed for posttrade records.
-        # mmtTradingMode: MMT mode; U = unscheduled auction in posttrade records.
-        # mmtModificationInd: MMT status; - = new trade, C = cancellation, A = amendment.
-        # mmtAlgoInd: MMT algorithmic indicator; H = algorithmic trade, - = no flag.
-        # priceNotation: price quotation type; 1 and 2 observed in DGAT posttrade.
-        # quantity: traded quantity or nominal amount; numeric.
-        # notionalAmount: nominal amount; present with priceNotation 2.
-        # price: execution price in the units specified by priceNotation; numeric.
-        # priceCurrency: price currency; EUR and other currencies observed.
-        # tradingDateAndTime: execution timestamp; ISO 8601 UTC with fractional seconds.
-        # publicationDateAndTime: publication timestamp; ISO 8601 UTC with fractional seconds.
-        # transactionIdentificationCode: alphanumeric transaction ID, also used for cancellations.
-        # venueOfExecution: execution venue MIC; XGAT or XGRM in posttrade records.
-        # venueOfPublication: publication venue MIC; XCEF for new posttrade records.
-
-        # parse data
-
-        if not line.strip():  # skip empty lines
+        if not line.strip():
             return True
 
         try:
@@ -76,61 +52,141 @@ class Normalizer(CustomNormalizer):
         if not isinstance(source_record, dict):
             return False
 
-        if source_record.get('messageId') == 'pretrade':
+        message_id = source_record.get('messageId')
+        rts = source_record.get('rts')
+        trade_id = source_record.get('transactionIdentificationCode')
+        has_message_type = message_id in ('pretrade', 'posttrade')
+        has_rts_trade_fields = (
+            isinstance(message_id, str) and bool(message_id)
+            and type(rts) is int and rts in (1, 2)
+            and isinstance(trade_id, str) and bool(trade_id)
+        )
+
+        data_format_ver = 'unknown'
+        if has_message_type:
+            data_format_ver = 'v1'  # before 9 Nov 2026
+        elif has_rts_trade_fields:
+            data_format_ver = 'v2'  # after 8 Nov 2026
+
+        process_record = getattr(self, f'_process_record_{data_format_ver}', None)
+        if not callable(process_record):
+            return False
+        return process_record(source_record)
+
+    def _process_record_v1(self, source_record: dict) -> bool:
+        # Data example:
+        # {"messageId":"posttrade","instrumentIdentificationCode":"KYG875721634","tradingSystem":"7","mmtTradingMode":"U","mmtModificationInd":"-","tradingDateAndTime":"2026-09-18T05:30:00.478000000Z","price":47.145,"quantity":243.0,"priceCurrency":"EUR","venueOfPublication":"XCEF","priceNotation":1,"publicationDateAndTime":"2026-09-18T05:30:00.739000000Z","transactionIdentificationCode":"XGATKYG87572163420260918053000478396","venueOfExecution":"XGAT","mmtAlgoInd":"H"}
+
+        # Data fields:
+        # messageId: message type; posttrade or pretrade observed.
+        # instrumentIdentificationCode: instrument identifier; 12-character ISIN.
+        # tradingSystem: MMT market mechanism; 7 observed for posttrade records.
+        # mmtTradingMode: MMT mode; U = unscheduled auction in posttrade records.
+        # mmtModificationInd: MMT status; - = new trade, C = cancellation, A = amendment.
+        # mmtAlgoInd: MMT algorithmic indicator; H = algorithmic trade, - = no flag.
+        # priceNotation: 1 = monetary value, 2 = percentage.
+        # quantity: traded quantity or nominal amount; numeric.
+        # notionalAmount: nominal amount; present with priceNotation 2.
+        # price: execution price in the units specified by priceNotation; numeric.
+        # priceCurrency: price currency; EUR and other currencies observed.
+        # tradingDateAndTime: execution timestamp; ISO 8601 UTC with fractional seconds.
+        # publicationDateAndTime: publication timestamp; ISO 8601 UTC with fractional seconds.
+        # transactionIdentificationCode: alphanumeric transaction ID, also used for cancellations.
+        # venueOfExecution: execution venue MIC; XGAT or XGRM in posttrade records.
+        # venueOfPublication: publication venue MIC; XCEF for new posttrade records.
+
+        if source_record['messageId'] == 'pretrade':
             return True
 
-        is_price_event = (
-            source_record.get('messageId') == 'posttrade'
-            and source_record.get('mmtModificationInd') == '-'  # new transaction
-            and source_record.get('venueOfExecution') is not None
-            and source_record.get('instrumentIdentificationCode') is not None
-            and source_record.get('tradingDateAndTime') is not None
-            and source_record.get('price') is not None  # zero allowed
-            and source_record.get('priceCurrency') is not None
-            and source_record.get('quantity') is not None  # zero allowed
-            and source_record.get('transactionIdentificationCode') is not None
-        )
+        status = source_record.get('mmtModificationInd')
+        currency = source_record.get('priceCurrency')
+        quantity = source_record.get('quantity')
+        if source_record.get('priceNotation') == 2:
+            currency = 'PERC'
+            if quantity is None:
+                quantity = source_record.get('notionalAmount')
 
-        if is_price_event:
+        return self._process_transaction(source_record, status, currency, quantity)
 
-            # convert to unified record
-            transaction = {
-                'dataset': 'DGAT',  # dataset ID
-                'mic': source_record['venueOfExecution'],  # trade execution venue
-                'isin': source_record['instrumentIdentificationCode'],  # instrument ID
-                'trade_time': source_record['tradingDateAndTime'],  # trade execution time (UTC)
-                'price': source_record['price'],
-                'currency': source_record['priceCurrency'],
-                'quantity': source_record['quantity'],
-                'quantity_unit': '',
-                '__tid': source_record['transactionIdentificationCode'],  # transaction ID
-            }
+    def _process_record_v2(self, source_record: dict) -> bool:
+        # Data example:
+        # {"messageId":"XGATXS2942479044EUR6AF168748651947B","rts":2,"tradingDateAndTime":"2026-11-09T06:30:07.242000000Z","instrumentIdentificationCode":"XS2942479044","price":97.193,"priceCurrency":"EUR","priceNotation":"PERC","notionalAmount":11000.00000,"venueOfExecution":"XGAT","publicationDateAndTime":"2026-11-09T06:30:12.356000000Z","venueOfPublication":"XCEF","transactionIdentificationCode":"XGATXS294247904420261109063007242520","flags":"ALGO","tradingSystem":"OTHR"}
 
-            self._buff_trans.append(transaction)
-            return True
+        # Data fields
+        # messageId - message identifier, 35 characters in the inspected DGAT files.
+        # rts - MiFIR reporting standard (1 = RTS 1, 2 = RTS 2).
+        # instrumentIdentificationCode - instrument identifier (ISIN).
+        # price - execution price in the units specified by priceNotation.
+        # priceCurrency - currency of a monetary price, e.g. EUR or USD.
+        # priceNotation - MONE for a monetary price, PERC for a percentage.
+        # quantity - traded units for MONE.
+        # notionalAmount - nominal amount read by the parser for PERC.
+        # tradingDateAndTime - execution timestamp in UTC with fractional seconds.
+        # publicationDateAndTime - publication timestamp in the same format.
+        # transactionIdentificationCode - trade identifier used to match cancellations.
+        # venueOfExecution - execution venue MIC, e.g. XGAT or XGRM.
+        # venueOfPublication - publication venue MIC, XCEF in the inspected files.
+        # tradingSystem - OTHR (other) in the inspected files.
+        # flags - optional comma-separated flags. ALGO marks algorithmic trading and
+        #         CANC cancels a trade, including when published as CANC,ALGO.
+        #         AMND marks an amendment. DGAT logs amendments.
 
-        is_amendment = (
-            source_record.get('messageId') == 'posttrade'
-            and source_record.get('mmtModificationInd') == 'A'
-        )
+        flags = source_record.get('flags')
+        if flags is not None and not isinstance(flags, str):
+            return False
 
-        if is_amendment:  # update existing transaction
-            return False  # save to log..
+        trade_flags = {flag.strip() for flag in (flags or '').split(',')}
+        if 'CANC' in trade_flags:
+            return self._process_transaction(source_record, 'C', None, None)
+        if 'AMND' in trade_flags:
+            return False  # DGAT logs amendments.
 
-        is_cancellation = (
-            source_record.get('messageId') == 'posttrade'
-            and source_record.get('mmtModificationInd') == 'C'
-            and source_record.get('transactionIdentificationCode')
-        )
+        notation = source_record.get('priceNotation')
+        if notation == 'PERC':
+            currency = 'PERC'
+            quantity = source_record.get('notionalAmount')
+        elif notation == 'MONE':
+            currency = source_record.get('priceCurrency')
+            quantity = source_record.get('quantity')
+        else:
+            return False
 
-        if is_cancellation:  # handle cancellation events
+        return self._process_transaction(source_record, '-', currency, quantity)
+
+    def _process_transaction(self, source_record: dict, status, currency, quantity) -> bool:
+        trade_id = source_record.get('transactionIdentificationCode')
+        if status == 'C' and trade_id:
             self._buff_trans = [
-                record for record in self._buff_trans
-                if record['__tid'] != source_record['transactionIdentificationCode']
+                record for record in self._buff_trans if record['__tid'] != trade_id
             ]
             return True
 
-        return False
+        if status != '-':
+            return False  # Includes amendments, which DGAT logs.
+
+        mic = source_record.get('venueOfExecution')
+        isin = source_record.get('instrumentIdentificationCode')
+        trade_time = source_record.get('tradingDateAndTime')
+        price = source_record.get('price')
+        if (
+            mic is None or isin is None or trade_time is None or price is None
+            or currency is None or quantity is None or trade_id is None
+        ):
+            return False
+
+        transaction = {
+            'dataset': 'DGAT',
+            'mic': mic,
+            'isin': isin,
+            'trade_time': trade_time,
+            'price': price,
+            'currency': currency,
+            'quantity': quantity,
+            'quantity_unit': '',
+            '__tid': trade_id,
+        }
+        self._buff_trans.append(transaction)
+        return True
 
 
 if __name__ == '__main__':
